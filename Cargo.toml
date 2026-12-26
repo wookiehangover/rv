@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/rv-core", "crates/rv-session", "crates/rv-app"]
+members = ["vendor/macvnc/rv-apple", "vendor/macvnc/hp-media", "vendor/macvnc/hp-protocol", "crates/rv-core", "crates/rv-session", "crates/rv-app"]
+exclude = ["vendor/vnc-rs"]
 resolver = "2"
 default-members = ["crates/rv-app"]
 
@@ -35,3 +36,6 @@ rv-session = { path = "crates/rv-session" }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+
+[patch.crates-io]
+vnc-rs = { path = "vendor/vnc-rs" }

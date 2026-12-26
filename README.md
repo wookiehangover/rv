@@ -4,6 +4,12 @@
 
 A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). Direct RFB (RFC 6143) connections, address-book chrome, and a session toolbar inspired by RealVNC Classic Viewer / Connect Viewer — original branding, not a RealVNC product.
 
+## Windows fork
+
+This fork adds Apple High Performance Screen Sharing to RV's existing session window. Right-click a saved Mac and select **Apple High Performance**. Automatic decoding tries NVIDIA NVDEC first and falls back to software HEVC. Standard VNC remains available.
+
+See the [Windows build and connection guide](perf/apple-windows.md) for the required FFmpeg libraries and the [benchmark notes](perf/README.md) for the standard VNC optimizations.
+
 ## Features
 
 - Address book with search, labels, list/grid views, desktop previews, and recents
@@ -134,4 +140,6 @@ macOS is the primary target. Linux and Windows should compile via GPUI.
 
 ## License
 
-[MIT](LICENSE) © 2026 Max Lv
+The combined RV application is distributed under [AGPL-3.0-or-later](vendor/macvnc/LICENSE-AGPL-3.0.txt). See the [MacVNC notices](vendor/macvnc/NOTICE.md) and [third-party provenance](vendor/macvnc/THIRD_PARTY.md).
+
+Original RV code © 2026 Max Lv, [MIT](LICENSE). Vendored components retain their respective licenses.

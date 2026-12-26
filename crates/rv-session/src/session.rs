@@ -16,13 +16,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shortest interval between incremental update requests once the previous
 /// one has been answered.
 const REFRESH_EVERY: Duration = Duration::from_millis(16);
-/// Longest interval without a request. Servers hold an incremental request
-/// until the screen changes, so this only matters as a keepalive; it also
-/// nudges vnc-rs's network task, which stops reading while its decoder is
-/// backlogged until the next outgoing message.
+/// Periodically renew an unanswered incremental request on idle desktops.
 const REFRESH_KEEPALIVE: Duration = Duration::from_millis(250);
-/// How long the loop idles waiting for input before polling decoded frames again.
-const POLL_EVERY: Duration = Duration::from_millis(4);
 /// Decoded frame events applied per scheduling slot. A server streaming
 /// updates must not keep the loop busy so long that a queued key-up waits;
 /// the remote side would auto-repeat the key in the meantime.
@@ -403,7 +398,17 @@ async fn session_loop(
             continue;
         }
 
+        // Wake on decoded data instead of sampling the channel every 4 ms.
+        // recv_event uses Tokio's cancellation-safe mpsc receive. The select
+        // releases its client lock before applying any outgoing command.
+        let deadline = if refresh_answered {
+            REFRESH_EVERY
+        } else {
+            REFRESH_KEEPALIVE
+        };
+        let remaining = deadline.saturating_sub(last_refresh.elapsed());
         tokio::select! {
+            biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None => {
@@ -417,7 +422,19 @@ async fn session_loop(
                     }
                 }
             }
-            _ = tokio::time::sleep(POLL_EVERY) => {}
+            ev = client.recv_event() => {
+                match ev {
+                    Ok(ev) => {
+                        handle_event(ev, &fb, send, &mut announced);
+                        refresh_answered = true;
+                    }
+                    Err(err) => {
+                        let _ = client.close().await;
+                        return Err(err.into());
+                    }
+                }
+            }
+            _ = tokio::time::sleep(remaining) => {}
         }
     }
 }

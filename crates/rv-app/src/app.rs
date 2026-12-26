@@ -17,6 +17,7 @@ use gpui_component::{
     v_flex,
 };
 
+use rv_core::ViewerMode;
 use rv_core::{
     AddressBook, ConnectRequest, Connection, ConnectionId, EncryptionMode, QualityPreset,
     delete_password, load_password, parse_server, save_password,
@@ -98,6 +99,7 @@ pub struct AddressBookApp {
     view_mode: ViewMode,
     filter: SidebarFilter,
     selected: Option<ConnectionId>,
+    viewer: ViewerMode,
     remember_password: bool,
     encryption: EncryptionMode,
     quality: QualityPreset,
@@ -158,11 +160,10 @@ impl AddressBookApp {
         let server_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("host, host:1, host::5901, [::1]:5900")
         });
-        let username_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Mac login name (optional)"));
+        let username_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mac login name"));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password (optional)")
+                .placeholder("Password")
                 .masked(true)
         });
         let labels_input = cx.new(|cx| InputState::new(window, cx).placeholder("work, lab, home"));
@@ -211,6 +212,7 @@ impl AddressBookApp {
             view_mode: ViewMode::Grid,
             filter: SidebarFilter::All,
             selected: None,
+            viewer: ViewerMode::Vnc,
             remember_password: true,
             encryption: EncryptionMode::LetServerChoose,
             quality: QualityPreset::Auto,
@@ -279,6 +281,7 @@ impl AddressBookApp {
             None => Default::default(),
         };
         self.editing = conn.map(|c| c.id);
+        self.viewer = conn.map_or(ViewerMode::Vnc, |c| c.viewer);
         self.encryption = conn.map_or(EncryptionMode::LetServerChoose, |c| c.encryption);
         self.quality = conn.map_or(QualityPreset::Auto, |c| c.quality);
         self.view_only = conn.is_some_and(|c| c.view_only);
@@ -351,6 +354,18 @@ impl AddressBookApp {
             .editing
             .and_then(|id| self.book.get(id).cloned())
             .unwrap_or_else(|| Connection::new(&name, &host, port));
+        conn.viewer = self.viewer;
+        if self.viewer != ViewerMode::Vnc && connect && (username.is_empty() || password.is_empty())
+        {
+            let field = if username.is_empty() {
+                &self.username_input
+            } else {
+                &self.password_input
+            };
+            field.update(cx, |s, cx| s.focus(window, cx));
+            self.set_status("Enter your Mac username and password.", cx);
+            return;
+        }
         conn.name = if name.trim().is_empty() {
             format!("{host}:{port}")
         } else {
@@ -364,6 +379,11 @@ impl AddressBookApp {
         conn.quality = self.quality;
         conn.view_only = self.view_only;
         conn.shared = self.shared;
+        // Do not forward or modify saved VNC credentials for an Apple session.
+        if conn.viewer != ViewerMode::Vnc {
+            self.finish_submit(conn, Some(password), connect, window, cx);
+            return;
+        }
         let forget_password = conn.remember_password && !self.remember_password;
         conn.remember_password = self.remember_password;
         let id = conn.id;
@@ -443,18 +463,24 @@ impl AddressBookApp {
                     self.set_status("Select a connection to connect", cx);
                     return;
                 };
-                self.connect_id(id, cx);
+                self.connect_id(id, window, cx);
             }
         }
     }
 
-    fn connect_id(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+    fn connect_id(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         if self.credential_busy {
             return;
         }
         let Some(conn) = self.book.get(id) else {
             return;
         };
+        if conn.viewer != ViewerMode::Vnc {
+            let entry = conn.clone();
+            self.open_editor(Some(&entry), window, cx);
+            self.password_input.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
         let remember = conn.remember_password;
         self.credential_busy = true;
         self.set_status(
@@ -498,10 +524,15 @@ impl AddressBookApp {
     }
 
     fn launch(&mut self, req: ConnectRequest, cx: &mut Context<Self>) {
+        let viewer = req
+            .connection_id
+            .and_then(|id| self.book.get(id))
+            .map_or(ViewerMode::Vnc, |entry| entry.viewer);
         self.status = format!("Connecting to {}…", req.display_name()).into();
         let title = req.display_name().to_string();
         let prefs = self.book.prefs();
         let options = session_window::SessionOptions {
+            viewer,
             scale: prefs.default_scale,
             pin_toolbar: prefs.pin_toolbar,
             menu_key: prefs.menu_key.clone(),
@@ -514,7 +545,7 @@ impl AddressBookApp {
 
     /// Connect to a command-line target. Reuses a saved entry with the same
     /// host and port; otherwise connects ad hoc without touching the book.
-    pub fn connect_target(&mut self, target: &str, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn connect_target(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         match parse_server(target) {
             Ok((host, port)) => {
                 let existing = self
@@ -525,7 +556,7 @@ impl AddressBookApp {
                     .map(|c| c.id);
                 if let Some(id) = existing {
                     self.selected = Some(id);
-                    self.connect_id(id, cx);
+                    self.connect_id(id, window, cx);
                 } else {
                     let conn = Connection::new("", &host, port);
                     let mut req = ConnectRequest::from_connection(&conn, None);
@@ -740,7 +771,7 @@ impl AddressBookApp {
                 cx.stop_propagation();
                 this.select(id, window, cx);
                 if ev.click_count() >= 2 {
-                    this.connect_id(id, cx);
+                    this.connect_id(id, window, cx);
                 }
             }))
             .context_menu(connection_menu(cx.entity(), id))
@@ -844,7 +875,7 @@ impl AddressBookApp {
                 cx.stop_propagation();
                 this.select(id, window, cx);
                 if ev.click_count() >= 2 {
-                    this.connect_id(id, cx);
+                    this.connect_id(id, window, cx);
                 }
             }))
             .context_menu(connection_menu(cx.entity(), id))
@@ -947,19 +978,32 @@ impl AddressBookApp {
 
         let body: AnyElement = match &self.modal {
             Modal::Connection => v_flex()
-                .gap_3()
-                .child(field("VNC server", Input::new(&self.server_input), cx))
+                .gap_2()
+                .child(field(
+                    if self.viewer == ViewerMode::Vnc {
+                        "VNC server"
+                    } else {
+                        "Mac IP or hostname"
+                    },
+                    Input::new(&self.server_input),
+                    cx,
+                ))
                 .child(field("Name", Input::new(&self.name_input), cx))
                 .child(field("Username", Input::new(&self.username_input), cx))
                 .child(field("Password", Input::new(&self.password_input), cx))
-                .when(self.editing.is_some() && self.remember_password, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted(cx))
-                            .child("Leave the password blank to keep the saved password."),
-                    )
-                })
+                .when(
+                    self.viewer == ViewerMode::Vnc
+                        && self.editing.is_some()
+                        && self.remember_password,
+                    |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted(cx))
+                                .child("Leave the password blank to keep the saved password."),
+                        )
+                    },
+                )
                 .child(field("Labels", Input::new(&self.labels_input), cx))
                 .child(connection_options(self, cx))
                 .child(
@@ -989,7 +1033,11 @@ impl AddressBookApp {
                                 .debug_selector(|| "modal-connect".into())
                                 .disabled(self.credential_busy)
                                 .primary()
-                                .label("Connect")
+                                .label(if self.viewer == ViewerMode::Vnc {
+                                    "Connect"
+                                } else {
+                                    "Connect to Mac"
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_connect(true, window, cx)
                                 })),
@@ -1436,15 +1484,40 @@ fn connection_menu(
 ) -> gpui_component::menu::PopupMenu {
     move |menu, _, _| {
         let connect = book.clone();
+        let apple = book.clone();
         let props = book.clone();
         let dup = book.clone();
         let del = book.clone();
-        menu.item(PopupMenuItem::new("Connect").on_click(move |_, _, cx| {
-            connect.update(cx, |this, cx| {
-                this.selected = Some(id);
-                this.connect_id(id, cx);
-            });
-        }))
+        menu.item(
+            PopupMenuItem::new("Connect").on_click(move |_, window, cx| {
+                connect.update(cx, |this, cx| {
+                    this.selected = Some(id);
+                    this.connect_id(id, window, cx);
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new("Apple High Performance...").on_click(move |_, window, cx| {
+                apple.update(cx, |this, cx| {
+                    if this.credential_busy {
+                        return;
+                    }
+                    let Some(mut entry) = this.book.get(id).cloned() else {
+                        return;
+                    };
+                    if entry.viewer == ViewerMode::Vnc {
+                        entry.viewer = ViewerMode::AppleAuto;
+                    }
+                    this.selected = Some(id);
+                    this.open_editor(Some(&entry), window, cx);
+                    if entry.username.is_some() {
+                        this.password_input.update(cx, |s, cx| s.focus(window, cx));
+                    } else {
+                        this.username_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                });
+            }),
+        )
         .item(
             PopupMenuItem::new("Properties…").on_click(move |_, window, cx| {
                 props.update(cx, |this, cx| {
@@ -1476,6 +1549,29 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
         .pt_2()
         .border_t_1()
         .border_color(theme::line(cx))
+        .child(setting_row(
+            "Connection mode",
+            Button::new("rv-mode").outline().small()
+                .label(if app.viewer == ViewerMode::Vnc { "Standard VNC" } else { "Apple High Performance" })
+                .tooltip("Switch between standard VNC and Apple High Performance")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.viewer = if this.viewer == ViewerMode::Vnc { ViewerMode::AppleAuto } else { ViewerMode::Vnc };
+                    this.password_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                })), cx))
+        .when(app.viewer != ViewerMode::Vnc, |panel| panel
+            .child(setting_row("HEVC decoder", Button::new("rv-codec").outline().small()
+                .label(if app.viewer == ViewerMode::AppleSoftware { "Software" } else { "Automatic" })
+                .tooltip("Automatic tries NVIDIA hardware decoding first")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.viewer = if this.viewer == ViewerMode::AppleAuto { ViewerMode::AppleSoftware } else { ViewerMode::AppleAuto };
+                    cx.notify();
+                })), cx))
+            .child(Switch::new("apple-view-only").checked(app.view_only).label("View only")
+                .on_click(cx.listener(|this,v: &bool,_,cx|{this.view_only=*v;cx.notify();})))
+            .child(div().text_xs().text_color(theme::muted(cx))
+                .child("Enter your Mac login each time. The Mac may switch to a virtual display during this session.")))
+        .when(app.viewer == ViewerMode::Vnc, |panel| panel
         .child(setting_row(
             "Encryption",
             Button::new("enc")
@@ -1533,7 +1629,7 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
                             cx.notify();
                         })),
                 ),
-        )
+        ))
 }
 
 fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl IntoElement {

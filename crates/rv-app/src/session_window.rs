@@ -15,6 +15,8 @@ use gpui_component::{
 use image::{ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
+use crate::high_performance::Transport;
+use rv_core::ViewerMode;
 use rv_core::{CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L};
 use rv_session::{SessionEvent, SessionHandle};
 
@@ -22,6 +24,7 @@ use crate::actions::*;
 use crate::theme;
 
 pub struct SessionOptions {
+    pub viewer: ViewerMode,
     pub scale: ScaleMode,
     pub pin_toolbar: bool,
     pub menu_key: String,
@@ -74,7 +77,8 @@ enum Phase {
 
 pub struct SessionView {
     req: ConnectRequest,
-    handle: SessionHandle,
+    handle: Transport,
+    viewer: ViewerMode,
     title: SharedString,
     status: SharedString,
     phase: Phase,
@@ -89,7 +93,8 @@ pub struct SessionView {
     buttons: u8,
     wheel_accum: Point<f32>,
     last_generation: u64,
-    render_image: Option<Arc<RenderImage>>,
+    bands: Vec<Arc<RenderImage>>,
+    full_frame: bool,
     fb_w: u16,
     fb_h: u16,
     error: Option<SharedString>,
@@ -105,6 +110,28 @@ pub struct SessionView {
 }
 
 impl SessionView {
+    fn open_transport(
+        req: &ConnectRequest,
+        viewer: ViewerMode,
+        cx: &mut Context<Self>,
+    ) -> Transport {
+        if viewer == ViewerMode::Vnc {
+            return Transport::Vnc(SessionHandle::spawn(req.clone()));
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        // Coalesce notifications while GPUI is busy. Dropping the transport
+        // closes the channel when its worker exits, including on reconnect.
+        cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                if this.update(cx, |view, cx| view.pump(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Transport::apple(req, viewer, tx)
+    }
+
     fn new(
         req: ConnectRequest,
         title: String,
@@ -112,7 +139,7 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let handle = SessionHandle::spawn(req.clone());
+        let handle = Self::open_transport(&req, options.viewer, cx);
         Self::with_handle(req, title, options, handle, window, cx)
     }
 
@@ -120,7 +147,7 @@ impl SessionView {
         req: ConnectRequest,
         title: String,
         options: SessionOptions,
-        handle: SessionHandle,
+        handle: Transport,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -132,25 +159,28 @@ impl SessionView {
             cx.on_blur(&focus, window, Self::update_local_cursor),
         ];
         let SessionOptions {
+            viewer,
             scale,
             pin_toolbar,
             menu_key,
             hide_shots,
             thumb_path,
         } = options;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if this.update(cx, |this, cx| this.pump(cx)).is_err() {
-                    break;
+        if viewer == ViewerMode::Vnc {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    if this.update(cx, |this, cx| this.pump(cx)).is_err() {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
-
+            })
+            .detach();
+        }
         Self {
+            viewer,
             req,
             handle,
             title: title.into(),
@@ -167,7 +197,8 @@ impl SessionView {
             buttons: 0,
             wheel_accum: point(0.0, 0.0),
             last_generation: 0,
-            render_image: None,
+            bands: Vec::new(),
+            full_frame: false,
             fb_w: 0,
             fb_h: 0,
             error: None,
@@ -184,8 +215,9 @@ impl SessionView {
     fn update_local_cursor(&mut self, window: &mut Window, _: &mut Context<Self>) {
         // The server paints its pointer into the framebuffer. Only hide ours
         // over the live picture; letterboxing and local controls keep a cursor.
-        let hidden = self.phase == Phase::Connected
-            && self.render_image.is_some()
+        let hidden = self.viewer == ViewerMode::Vnc
+            && self.phase == Phase::Connected
+            && !self.bands.is_empty()
             && !self.view_only()
             && !self.show_menu
             && self.canvas_hovered
@@ -205,10 +237,7 @@ impl SessionView {
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
-        // Rebuild the GPU image at most once per tick: each rebuild copies the
-        // whole framebuffer on the UI thread, and this thread also delivers key
-        // events. Stalling it delays key-ups, which the remote turns into
-        // auto-repeat.
+        // Coalesce rectangle events before snapshotting the changed bands.
         let mut frame = None;
         let mut changed = false;
         for ev in self.handle.drain() {
@@ -249,35 +278,67 @@ impl SessionView {
             self.last_generation = generation;
             self.rebuild_image(cx);
         }
+        if self.phase == Phase::Connected
+            && let Some(video) = self.handle.take_frame()
+        {
+            let (w, h) = (video.width, video.height);
+            if let Some(buf) = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, video.pixels) {
+                self.fb_w = w as u16;
+                self.fb_h = h as u16;
+                self.full_frame = true;
+                self.clear_bands(cx);
+                self.bands
+                    .push(Arc::new(RenderImage::new(SmallVec::from_elem(
+                        image::Frame::new(buf),
+                        1,
+                    ))));
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
     }
 
     fn rebuild_image(&mut self, cx: &mut App) {
-        let snapshot = {
-            let Ok(fb) = self.handle.framebuffer.lock() else {
+        let (width, height, (full, updates)) = {
+            let Transport::Vnc(vnc) = &self.handle else {
                 return;
             };
-            self.fb_w = fb.width;
-            self.fb_h = fb.height;
-            if fb.width == 0 || fb.height == 0 {
+            let Ok(mut fb) = vnc.framebuffer.lock() else {
                 return;
-            }
-            // The compositor already stores BGRA, which is what RenderImage
-            // uploads, so this is a plain copy.
-            (fb.width, fb.height, fb.pixels.clone())
+            };
+            self.last_generation = fb.generation;
+            (fb.width, fb.height, fb.snapshot(self.full_frame))
         };
-        let (width, height, pixels) = snapshot;
-        let Some(buf) = ImageBuffer::<Rgba<u8>, _>::from_raw(width as u32, height as u32, pixels)
-        else {
+        if self.full_frame != full || (self.fb_w, self.fb_h) != (width, height) {
+            self.full_frame = full;
+            self.clear_bands(cx);
+        }
+        self.fb_w = width;
+        self.fb_h = height;
+        if width == 0 || height == 0 {
             return;
-        };
-        let image = Arc::new(RenderImage::new(SmallVec::from_elem(
-            image::Frame::new(buf),
-            1,
-        )));
-        if let Some(old) = self.render_image.replace(image) {
+        }
+        for (i, pixels) in updates {
+            let rows = pixels.len() / (usize::from(width) * 4);
+            let buf = ImageBuffer::<Rgba<u8>, _>::from_raw(width.into(), rows as u32, pixels)
+                .expect("complete BGRA rows");
+            let image = Arc::new(RenderImage::new(SmallVec::from_elem(
+                image::Frame::new(buf),
+                1,
+            )));
+            if let Some(slot) = self.bands.get_mut(i) {
+                cx.drop_image(std::mem::replace(slot, image), None);
+            } else {
+                debug_assert_eq!(i, self.bands.len());
+                self.bands.push(image);
+            }
+        }
+    }
+
+    fn clear_bands(&mut self, cx: &mut App) {
+        for old in self.bands.drain(..) {
             cx.drop_image(old, None);
         }
     }
@@ -289,7 +350,8 @@ impl SessionView {
         let Some(path) = &self.thumb_path else {
             return;
         };
-        if let Ok(fb) = self.handle.framebuffer.lock()
+        if let Transport::Vnc(vnc) = &self.handle
+            && let Ok(fb) = vnc.framebuffer.lock()
             && let Some(png) = fb.thumbnail_png(320)
         {
             let _ = std::fs::write(path, png);
@@ -421,16 +483,14 @@ impl SessionView {
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
         self.local_cursor.set_hidden(false);
-        self.handle = SessionHandle::spawn(self.req.clone());
+        self.handle = Self::open_transport(&self.req, self.viewer, cx);
         self.phase = Phase::Connecting;
         self.error = None;
         self.status = "Connecting…".into();
         self.buttons = 0;
         self.last_generation = 0;
         self.keys = Keyboard::new();
-        if let Some(old) = self.render_image.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_bands(cx);
         cx.notify();
     }
 
@@ -616,7 +676,17 @@ impl SessionView {
                     .text_color(theme::toolbar_muted())
                     .text_ellipsis()
                     .max_w(px(260.))
-                    .child(self.status.clone()),
+                    .child(
+                        if let Some(codec) = self
+                            .handle
+                            .decoder()
+                            .filter(|_| self.phase == Phase::Connected)
+                        {
+                            format!("{}  |  {}", codec, self.status).into()
+                        } else {
+                            self.status.clone()
+                        },
+                    ),
             )
             .child(
                 Button::new("info")
@@ -868,8 +938,22 @@ impl SessionView {
                 },
             ),
             ("Scaling", self.scale.label().into()),
-            ("Encryption", self.req.encryption.label().into()),
-            ("Quality", self.req.quality.label().into()),
+            if let Some(decoder) = self.handle.decoder() {
+                ("Video", decoder.into())
+            } else {
+                ("Quality", self.req.quality.label().into())
+            },
+            if let Transport::Apple { latency, .. } = &self.handle {
+                (
+                    "Network RTT",
+                    latency.map_or_else(
+                        || "Measuring".to_owned(),
+                        |t| format!("{} ms", t.as_millis()),
+                    ),
+                )
+            } else {
+                ("Encryption", self.req.encryption.label().into())
+            },
             (
                 "Access",
                 if self.view_only() {
@@ -981,7 +1065,7 @@ impl SessionView {
     }
 
     fn render_picture(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(image) = self.render_image.clone() else {
+        if self.bands.is_empty() {
             return v_flex()
                 .size_full()
                 .items_center()
@@ -1000,6 +1084,44 @@ impl SessionView {
                 )
                 .into_any_element();
         };
+        let bands = self.bands.clone();
+        let full = self.full_frame;
+        let (w, h, mode) = (self.fb_w, self.fb_h, self.scale);
+        let picture = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let (x, y, width, height) = dest_rect(
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                    w,
+                    h,
+                    mode,
+                );
+                // Adjacent bands share a boundary even at fractional DPI and fit scales.
+                let edge = |i: usize| {
+                    let step = if full {
+                        usize::from(h)
+                    } else {
+                        rv_session::Framebuffer::BAND
+                    };
+                    let row = (i * step).min(usize::from(h));
+                    bounds.origin.y + px(y + height * row as f32 / f32::from(h))
+                };
+                for (i, image) in bands.into_iter().enumerate() {
+                    let top = edge(i);
+                    let area = Bounds::new(
+                        point(bounds.origin.x + px(x), top),
+                        size(px(width), edge(i + 1) - top),
+                    );
+                    if let Err(err) =
+                        window.paint_image(area, area, Corners::default(), image, 0, false)
+                    {
+                        tracing::warn!("Failed to paint desktop band: {err}");
+                    }
+                }
+            },
+        )
+        .size_full();
         let probe = {
             let cell = self.image_box.clone();
             let update_cursor = cx.listener(|this, hovered: &bool, window, cx| {
@@ -1050,13 +1172,7 @@ impl SessionView {
             ScaleMode::Fit | ScaleMode::Stretch => div()
                 .relative()
                 .size_full()
-                .child(img(image).id("fb").size_full().object_fit(
-                    if self.scale == ScaleMode::Fit {
-                        ObjectFit::Contain
-                    } else {
-                        ObjectFit::Fill
-                    },
-                ))
+                .child(picture)
                 .child(probe)
                 .into_any_element(),
             ScaleMode::Actual => div()
@@ -1077,7 +1193,7 @@ impl SessionView {
                                 .flex_shrink_0()
                                 .w(px(f32::from(self.fb_w)))
                                 .h(px(f32::from(self.fb_h)))
-                                .child(img(image).id("fb").size_full().object_fit(ObjectFit::Fill))
+                                .child(picture)
                                 .child(probe),
                         ),
                 )

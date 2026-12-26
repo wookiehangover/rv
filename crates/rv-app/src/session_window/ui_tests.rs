@@ -36,13 +36,14 @@ fn setup(
                 request,
                 "Offscreen desktop".into(),
                 SessionOptions {
+                    viewer: rv_core::ViewerMode::Vnc,
                     scale: ScaleMode::Fit,
                     pin_toolbar: true,
                     menu_key: "f8".into(),
                     hide_shots: true,
                     thumb_path: None,
                 },
-                handle,
+                super::Transport::Vnc(handle),
                 window,
                 cx,
             );
@@ -209,4 +210,42 @@ fn offscreen_keyboard_forwards_pairs_and_consumes_menu_shortcuts(cx: &mut TestAp
         .collect();
     assert_eq!(keys, [(u32::from(b'a'), true), (u32::from(b'a'), false)]);
     view.read_with(cx, |view, _| assert!(!view.show_menu));
+}
+
+#[gpui::test]
+fn apple_frame_uses_rv_picture_scaling_and_toolbar(cx: &mut TestAppContext) {
+    use super::Transport;
+    use rv_apple::{RgbaFrame, backend};
+    use std::sync::Arc;
+    let (view, cx, _peer) = setup(cx, false);
+    let worker = backend::start(Arc::new(|| {}));
+    *worker.latest.lock().unwrap() = Some(RgbaFrame {
+        width: 640,
+        height: 360,
+        pixels: [202, 37, 58, 255].repeat(640 * 360),
+    });
+    view.update(cx, |view, cx| {
+        view.handle = Transport::Apple {
+            worker: Box::new(worker),
+            nvdec: Some(true),
+            latency: None,
+        };
+        view.viewer = rv_core::ViewerMode::AppleAuto;
+        view.info_open = true;
+        view.pump(cx);
+        assert_eq!((view.fb_w, view.fb_h), (640, 360));
+        assert!(view.full_frame && view.pin_toolbar);
+        assert_eq!(view.bands.len(), 1);
+        assert_eq!(
+            &view.bands[0].as_bytes(0).unwrap()[..4],
+            &[58, 37, 202, 255]
+        );
+        view.set_scale(ScaleMode::Stretch, cx);
+    });
+    cx.run_until_parked();
+    let center = picture(&view, cx).center();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.map_pointer(center), Some((320, 180)));
+        assert_eq!(v.handle.decoder(), Some("HEVC · NVDEC"));
+    });
 }

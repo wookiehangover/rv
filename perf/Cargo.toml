@@ -1,0 +1,13 @@
+[workspace]
+[package]
+name="rv-bench"
+edition="2021"
+version="0.1.0"
+[[bin]]
+name="bench"
+path="bench.rs"
+[dependencies]
+vnc={package="vnc-rs",version="=0.5.3"}
+tokio={version="1",features=["full"]}
+flate2="1"
+tracing="0.1"

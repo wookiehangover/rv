@@ -13,10 +13,55 @@ pub struct Framebuffer {
     /// Packed BGRA8, row-major.
     pub pixels: Vec<u8>,
     pub generation: u64,
+    dirty: Vec<bool>,
 }
 
 impl Framebuffer {
+    // One band matches a ZRLE tile row. A full-width band is contiguous in BGRA.
+    pub const BAND: usize = 64;
+
+    fn mark_rows(&mut self, y: u16, height: u16) {
+        let start = usize::from(y);
+        let end = (start + usize::from(height)).min(usize::from(self.height));
+        if start < end {
+            self.dirty[start / Self::BAND..end.div_ceil(Self::BAND)].fill(true);
+        }
+    }
+
+    /// Single UI consumer. Return only changed strips and release the framebuffer
+    /// lock before constructing or freeing any GPU resources.
+    /// Keep a single texture for dense updates. On returning to band mode
+    /// every band must be seeded once, even those unchanged in this update.
+    pub fn snapshot(&mut self, was_full: bool) -> (bool, Vec<(usize, Vec<u8>)>) {
+        let count = self.dirty.iter().filter(|&&d| d).count();
+        if count == 0 {
+            return (was_full, Vec::new());
+        }
+        if count * 4 >= self.dirty.len() * 3 {
+            self.dirty.fill(false);
+            return (true, vec![(0, self.pixels.clone())]);
+        }
+        if was_full {
+            self.dirty.fill(true);
+        }
+        (false, self.take_bands())
+    }
+
+    fn take_bands(&mut self) -> Vec<(usize, Vec<u8>)> {
+        let stride = usize::from(self.width) * 4;
+        let mut updates = Vec::new();
+        for (i, dirty) in self.dirty.iter_mut().enumerate() {
+            if std::mem::take(dirty) {
+                let lo = i * Self::BAND * stride;
+                let hi = (lo + Self::BAND * stride).min(self.pixels.len());
+                updates.push((i, self.pixels[lo..hi].to_vec()));
+            }
+        }
+        updates
+    }
+
     pub fn resize(&mut self, width: u16, height: u16) {
+        self.dirty = vec![true; usize::from(height).div_ceil(Self::BAND)];
         self.width = width;
         self.height = height;
         self.pixels = vec![0; width as usize * height as usize * 4];
@@ -71,6 +116,7 @@ impl Framebuffer {
         if data.len() < expected || rw == 0 || rh == 0 {
             return;
         }
+        self.mark_rows(rect.y, rect.height);
         for row in 0..rh {
             let dy = rect.y as usize + row;
             if dy >= h {
@@ -112,6 +158,7 @@ impl Framebuffer {
         if rw == 0 || rh == 0 {
             return;
         }
+        self.mark_rows(dst.y, rh as u16);
         let mut tmp = vec![0u8; rw * rh * 4];
         for row in 0..rh {
             let sy = src.y as usize + row;
@@ -182,6 +229,93 @@ pub enum Apply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_cover_resize_crossing_writes_and_copy_destinations() {
+        let mut fb = Framebuffer::default();
+        fb.resize(8, 130);
+        let mut mirror = fb
+            .take_bands()
+            .into_iter()
+            .flat_map(|(_, data)| data)
+            .collect::<Vec<_>>();
+        assert_eq!(mirror, fb.pixels);
+        assert!(fb.take_bands().is_empty());
+        let r = Rect {
+            x: 1,
+            y: 63,
+            width: 3,
+            height: 2,
+        };
+        fb.blit(&r, &[7; 24]);
+        fb.copy_rect(Rect { y: 128, ..r }, r);
+        let bands = fb.take_bands();
+        assert_eq!(bands.len(), 3);
+        for (i, bytes) in bands {
+            let lo = i * 64 * 8 * 4;
+            mirror[lo..lo + bytes.len()].copy_from_slice(&bytes);
+        }
+        assert_eq!(mirror, fb.pixels);
+        fb.blit(&Rect { y: 70, ..r }, &[9; 24]);
+        assert_eq!(fb.take_bands().len(), 1);
+        fb.resize(4, 1);
+        assert_eq!(fb.take_bands(), vec![(0, vec![0; 16])]);
+    }
+
+    #[test]
+    fn switching_between_full_frames_and_bands() {
+        let mut fb = Framebuffer::default();
+        fb.resize(8, 256);
+        let (full, first) = fb.snapshot(false);
+        assert!(full);
+        assert_eq!(first[0].1, fb.pixels);
+        fb.mark_rows(0, 1);
+        let (full, seed) = fb.snapshot(true);
+        assert!(!full);
+        assert_eq!(seed.len(), 4);
+        fb.mark_rows(130, 2);
+        assert_eq!(fb.snapshot(false).1[0].0, 2);
+        fb.mark_rows(0, 256);
+        assert!(fb.snapshot(false).0);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn snapshot_cost() {
+        use std::{hint::black_box, time::Instant};
+        let mut fb = Framebuffer::default();
+        fb.resize(3840, 2160);
+        fb.pixels.fill(127);
+        fb.take_bands();
+        for (y, h) in [(4, 32), (48, 32), (0, 720), (0, 2160)] {
+            let mut t = [vec![], vec![]];
+            let mut bytes = 0;
+            for round in 0..33 {
+                for j in [round % 2, 1 - round % 2] {
+                    fb.mark_rows(y, h);
+                    let start = Instant::now();
+                    if j == 0 {
+                        black_box(fb.pixels.clone());
+                    } else {
+                        let (_, b) = black_box(fb.snapshot(false));
+                        bytes = b.iter().map(|(_, v)| v.len()).sum::<usize>();
+                    }
+                    if round > 1 {
+                        t[j].push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            for x in &mut t {
+                x.sort();
+            }
+            println!(
+                "y={y} h={h} bytes={bytes} old={} ns new={} ns speedup={:.2}",
+                t[0][15],
+                t[1][15],
+                t[0][15] as f64 / t[1][15] as f64
+            );
+        }
+    }
 
     #[test]
     fn blit_and_copy() {

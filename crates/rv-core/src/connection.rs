@@ -111,9 +111,21 @@ impl ScaleMode {
     }
 }
 
+/// Transport is selected explicitly. Never downgrade an Apple session to VNC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewerMode {
+    #[default]
+    Vnc,
+    #[serde(alias = "AppleHevc", alias = "AppleAvc")]
+    AppleAuto,
+    AppleSoftware,
+}
+
 /// A saved address-book entry. Passwords live in the OS keychain, never here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Connection {
+    #[serde(default)]
+    pub viewer: ViewerMode,
     pub id: ConnectionId,
     pub name: String,
     pub host: String,
@@ -152,6 +164,7 @@ impl Connection {
             }
         };
         Self {
+            viewer: ViewerMode::Vnc,
             id: ConnectionId::new(),
             name,
             host,
@@ -273,6 +286,20 @@ fn parse_port(s: &str) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_apple_modes_migrate_and_vnc_stays_the_default() {
+        for mode in ["AppleHevc", "AppleAvc", "AppleAuto"] {
+            let parsed: ViewerMode = serde_json::from_value(serde_json::json!(mode)).unwrap();
+            assert_eq!(parsed, ViewerMode::AppleAuto);
+        }
+        let mut old = serde_json::to_value(Connection::new("Mac", "localhost", 5900)).unwrap();
+        old.as_object_mut().unwrap().remove("viewer");
+        assert_eq!(
+            serde_json::from_value::<Connection>(old).unwrap().viewer,
+            ViewerMode::Vnc
+        );
+    }
 
     #[test]
     fn parse_host_only() {
