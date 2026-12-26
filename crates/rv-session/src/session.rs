@@ -26,6 +26,7 @@ const MAX_EVENTS_PER_SLOT: usize = 64;
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Status(String),
+    RemoteApple,
     Connected { width: u16, height: u16 },
     FrameReady { generation: u64 },
     Clipboard(String),
@@ -294,7 +295,10 @@ async fn connect(
 ) -> Result<vnc::VncClient, SessionError> {
     let addr = format!("{}:{}", request.host, request.port);
     let mut tcp = dial(&addr).await?;
-    let types = vencrypt::read_security_types(&mut tcp).await?;
+    let (types, apple) = vencrypt::read_security_types(&mut tcp).await?;
+    if apple {
+        send(SessionEvent::RemoteApple);
+    }
     let stream = match choose_transport(
         request.encryption,
         &types,

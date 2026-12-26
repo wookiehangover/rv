@@ -397,8 +397,12 @@ fn ard_authentication_frame_and_input() {
     request.username = Some("test-user".into());
     request.password = Some("test-password".into());
     let handle = SessionHandle::spawn(request);
+    let apple = std::cell::Cell::new(false);
     assert!(
         wait_for(&handle, Duration::from_secs(5), |event| {
+            if matches!(event, SessionEvent::RemoteApple) {
+                apple.set(true);
+            }
             if let SessionEvent::Error(error) = event {
                 panic!("ARD connection failed: {error}");
             }
@@ -406,6 +410,10 @@ fn ard_authentication_frame_and_input() {
                 && handle.framebuffer.lock().unwrap().pixels.get(..4) == Some(&[0, 80, 200, 255])
         }),
         "expected authenticated desktop frame"
+    );
+    assert!(
+        apple.get(),
+        "preserve the Apple greeting for shortcut selection"
     );
     {
         let fb = handle.framebuffer.lock().unwrap();

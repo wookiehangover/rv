@@ -299,6 +299,7 @@ fn apple_frame_uses_rv_picture_scaling_and_toolbar(cx: &mut TestAppContext) {
     let center = picture(&view, cx).center();
     view.read_with(cx, |v, _| {
         assert_eq!(v.map_pointer(center), Some((320, 180)));
+        assert_eq!(v.remote_copy_paste_modifier().0, rv_core::XK_SUPER_L);
         assert_eq!(v.handle.decoder(), Some("HEVC · NVDEC"));
     });
 }
@@ -539,5 +540,143 @@ fn reuse_requires_matching_access_account_and_viewer() {
         (AppleAuto, false, "other"),
     ] {
         assert_ne!(base, key.clone().profile(viewer, readonly, Some(user)));
+    }
+}
+
+#[gpui::test]
+fn offscreen_copy_and_paste_buttons_adapt_to_remote_platform(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+
+    // Standard RFB remote -> Ctrl+C / Ctrl+V
+    click(cx, "remote-copy");
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_CONTROL_L, true),
+            (u32::from(b'c'), true),
+            (u32::from(b'c'), false),
+            (rv_core::XK_CONTROL_L, false),
+        ]
+    );
+
+    cx.write_to_clipboard(ClipboardItem::new_string("paste-me".into()));
+    click(cx, "remote-paste");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    assert!(
+        matches!(peer.commands.try_recv(), Ok(SessionCommand::Input(vnc::X11Event::CopyText(text))) if text=="paste-me")
+    );
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_CONTROL_L, true),
+            (u32::from(b'v'), true),
+            (u32::from(b'v'), false),
+            (rv_core::XK_CONTROL_L, false),
+        ]
+    );
+
+    // Mac remote (RFB 003.889) -> Cmd+C / Cmd+V
+    peer.events.send(SessionEvent::RemoteApple).unwrap();
+    view.update(cx, |view, cx| view.pump(cx));
+    cx.run_until_parked();
+
+    click(cx, "remote-copy");
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_SUPER_L, true),
+            (u32::from(b'c'), true),
+            (u32::from(b'c'), false),
+            (rv_core::XK_SUPER_L, false),
+        ]
+    );
+
+    click(cx, "remote-paste");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    assert!(
+        matches!(peer.commands.try_recv(), Ok(SessionCommand::Input(vnc::X11Event::CopyText(text))) if text=="paste-me")
+    );
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_SUPER_L, true),
+            (u32::from(b'v'), true),
+            (u32::from(b'v'), false),
+            (rv_core::XK_SUPER_L, false),
+        ]
+    );
+
+    // Clicking toolbar buttons must return focus to the session view.
+    let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+    assert!(still_focused);
+}
+
+#[gpui::test]
+fn apple_paste_rejects_lossy_or_oversized_text_before_sending(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    view.update(cx, |v, _| {
+        v.viewer = rv_core::ViewerMode::AppleSoftware;
+        assert!(!v.push_clipboard("你好".into()));
+        assert!(!v.push_clipboard("a".repeat(65_491)));
+        assert!(v.push_clipboard("café".into()));
+    });
+    assert!(
+        matches!(commands(&mut peer).as_slice(), [SessionCommand::Input(vnc::X11Event::CopyText(text))] if text=="café")
+    );
+}
+
+#[gpui::test]
+fn clipboard_controls_respect_view_only_and_disconnect(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, true);
+    let _ = commands(&mut peer);
+    cx.write_to_clipboard(ClipboardItem::new_string("test".into()));
+    view.update(cx, |v, cx| {
+        v.send_remote_copy();
+        v.send_remote_paste(cx);
+        assert!(v.pending_paste.is_none());
+    });
+    assert!(commands(&mut peer).is_empty());
+    view.update(cx, |v, cx| {
+        v.req.view_only = false;
+        v.send_remote_paste(cx);
+        assert!(v.pending_paste.is_some());
+        v.disconnect(cx);
+        assert!(v.pending_paste.is_none());
+    });
+    let _ = commands(&mut peer);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    assert!(typed_keys(&mut peer).is_empty());
+}
+
+#[gpui::test]
+fn minimum_window_keeps_clipboard_and_disconnect_visible(cx: &mut TestAppContext) {
+    let (_view, cx, _peer) = setup(cx, false);
+    for width in [1280., 640.] {
+        cx.simulate_resize(gpui::size(px(width), px(400.)));
+        cx.run_until_parked();
+        let mut right = px(0.);
+        for id in [
+            "remote-copy",
+            "remote-paste",
+            "send-clipboard",
+            "disconnect-button",
+        ] {
+            let bounds = cx.debug_bounds(id).expect("toolbar button");
+            assert!(
+                bounds.left() >= right
+                    && bounds.size.width >= px(16.)
+                    && bounds.right() <= px(width),
+                "{id} at {width}: {bounds:?}"
+            );
+            right = bounds.right();
+        }
     }
 }

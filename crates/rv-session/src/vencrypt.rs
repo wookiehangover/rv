@@ -63,8 +63,8 @@ pub fn security_type_name(t: u8) -> String {
     }
 }
 
-/// Do the RFB version exchange and return the server's security type list.
-pub async fn read_security_types(stream: &mut TcpStream) -> Result<Vec<u8>, SessionError> {
+/// Do the RFB version exchange and return security types and the Apple banner flag.
+pub async fn read_security_types(stream: &mut TcpStream) -> Result<(Vec<u8>, bool), SessionError> {
     let mut version = [0u8; 12];
     stream.read_exact(&mut version).await?;
     if !version.starts_with(b"RFB ") {
@@ -83,7 +83,7 @@ pub async fn read_security_types(stream: &mut TcpStream) -> Result<Vec<u8>, Sess
     }
     let mut types = vec![0u8; count as usize];
     stream.read_exact(&mut types).await?;
-    Ok(types)
+    Ok((types, version == *b"RFB 003.889\n"))
 }
 
 enum Transport {

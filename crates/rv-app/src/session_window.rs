@@ -37,6 +37,10 @@ pub struct SessionOptions {
     pub thumb_path: Option<PathBuf>,
 }
 
+/// Delay between pushing local clipboard text to the remote and injecting the
+/// paste shortcut so macOS `pboard` / Extended Clipboard commits first.
+const PASTE_AFTER_CLIPBOARD_SYNC: Duration = Duration::from_millis(100);
+
 /// Pixels of scroll per RFB wheel click. One notch of a mouse wheel is one
 /// line, which GPUI reports as this many pixels; trackpads accumulate.
 const WHEEL_STEP: f32 = 20.0;
@@ -309,6 +313,10 @@ pub struct SessionView {
     menu_key: String,
     hide_shots: bool,
     thumb_path: Option<PathBuf>,
+    /// Remote server identified itself as macOS Screen Sharing (`RFB 003.889`),
+    /// so Copy/Paste shortcuts use Cmd (`XK_SUPER_L`) instead of Ctrl.
+    remote_apple: bool,
+    pending_paste: Option<Task<()>>,
     show_menu: bool,
     info_open: bool,
     buttons: u8,
@@ -428,6 +436,8 @@ impl SessionView {
             menu_key,
             hide_shots,
             thumb_path,
+            remote_apple: false,
+            pending_paste: None,
             show_menu: false,
             info_open: false,
             buttons: 0,
@@ -485,6 +495,7 @@ impl SessionView {
             changed = true;
             match ev {
                 SessionEvent::Status(s) => self.status = s.into(),
+                SessionEvent::RemoteApple => self.remote_apple = true,
                 SessionEvent::Connected { width, height } => {
                     self.fb_w = width;
                     self.fb_h = height;
@@ -679,10 +690,75 @@ impl SessionView {
         self.send_keys([(keysym, true), (keysym, false)]);
     }
 
-    fn send_cad(&mut self) {
-        let down = CAD_KEYSYMS.iter().map(|k| (*k, true));
-        let up = CAD_KEYSYMS.iter().rev().map(|k| (*k, false));
+    fn send_chord(&mut self, keysyms: &[u32]) {
+        let down = keysyms.iter().map(|k| (*k, true));
+        let up = keysyms.iter().rev().map(|k| (*k, false));
         self.send_keys(down.chain(up));
+    }
+
+    fn send_cad(&mut self) {
+        self.send_chord(&CAD_KEYSYMS);
+    }
+
+    fn remote_copy_paste_modifier(&self) -> (u32, &'static str) {
+        if self.viewer != ViewerMode::Vnc || self.remote_apple {
+            (rv_core::XK_SUPER_L, "⌘")
+        } else {
+            (XK_CONTROL_L, "Ctrl+")
+        }
+    }
+
+    fn send_remote_copy(&mut self) {
+        if self.view_only() || self.phase != Phase::Connected {
+            return;
+        }
+        let (modifier, label) = self.remote_copy_paste_modifier();
+        self.send_chord(&[modifier, u32::from(b'c')]);
+        self.status = format!("Sent {label}C").into();
+    }
+
+    fn send_remote_paste(&mut self, cx: &mut Context<Self>) {
+        if self.view_only() || self.phase != Phase::Connected {
+            return;
+        }
+        let (modifier, label) = self.remote_copy_paste_modifier();
+        if let Some(text) = clipboard_text(cx) {
+            if !self.push_clipboard(text) {
+                return;
+            }
+            self.status = format!("Pasting ({label}V)…").into();
+            self.pending_paste = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(PASTE_AFTER_CLIPBOARD_SYNC)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.view_only() && this.phase == Phase::Connected {
+                        this.send_chord(&[modifier, u32::from(b'v')]);
+                        this.status = format!("Sent {label}V").into();
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            self.send_chord(&[modifier, u32::from(b'v')]);
+            self.status = format!("Sent {label}V").into();
+        }
+    }
+
+    fn push_clipboard(&mut self, text: String) -> bool {
+        if self.viewer != ViewerMode::Vnc {
+            // HP sends one Latin-1 ClientCutText record with an 8-byte header.
+            if text.chars().take(65_491).count() > 65_490 {
+                self.status = "Clipboard exceeds 65,490 characters".into();
+                return false;
+            }
+            if text.chars().any(|c| c as u32 > 255) {
+                self.status = "Apple HP clipboard requires Latin-1 text".into();
+                return false;
+            }
+        }
+        self.handle.copy_text(text);
+        true
     }
 
     fn send_clipboard(&mut self, cx: &App) {
@@ -693,7 +769,9 @@ impl SessionView {
             self.status = "Clipboard is empty".into();
             return;
         };
-        self.handle.copy_text(text);
+        if !self.push_clipboard(text) {
+            return;
+        }
         self.status = "Clipboard sent".into();
     }
 
@@ -714,6 +792,7 @@ impl SessionView {
         self.save_thumb();
         let released = self.keys.release_all();
         self.send_keys(released);
+        self.pending_paste = None;
         self.handle.close();
         self.status = "Disconnecting…".into();
         cx.notify();
@@ -738,6 +817,8 @@ impl SessionView {
         self.local_cursor.set_hidden(false);
         self.handle = Self::open_transport(&self.req, self.viewer, cx);
         self.phase = Phase::Connecting;
+        self.remote_apple = false;
+        self.pending_paste = None;
         self.error = None;
         self.status = "Connecting…".into();
         self.buttons = 0;
@@ -821,8 +902,14 @@ impl SessionView {
         self.send_keys(events);
     }
 
-    fn render_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        fullscreen: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let live = self.phase == Phase::Connected && !self.view_only();
+        let (_, mod_label) = self.remote_copy_paste_modifier();
         h_flex()
             .h(theme::toolbar_height())
             .w_full()
@@ -874,8 +961,8 @@ impl SessionView {
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::ResizeCorner)
-                    .label(self.scale.label())
-                    .tooltip("Scaling: click to cycle")
+                    .when(!compact, |b| b.label(self.scale.label()))
+                    .tooltip(format!("{} · Click to cycle scaling", self.scale.label()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let next = this.scale.cycle();
                         this.set_scale(next, cx);
@@ -941,8 +1028,36 @@ impl SessionView {
             .child(toolbar_sep())
             .child(
                 tool_btn(
+                    "copy",
+                    gpui_kit_assets::IconName::ClipboardCopy,
+                    format!("Copy on remote ({mod_label}C)"),
+                    cx.listener(|this, _, window, cx| {
+                        this.send_remote_copy();
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .debug_selector(|| "remote-copy".into())
+                .disabled(!live),
+            )
+            .child(
+                tool_btn(
+                    "paste",
+                    gpui_kit_assets::IconName::ClipboardPaste,
+                    format!("Paste on remote ({mod_label}V)"),
+                    cx.listener(|this, _, window, cx| {
+                        this.send_remote_paste(cx);
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .debug_selector(|| "remote-paste".into())
+                .disabled(!live),
+            )
+            .child(
+                tool_btn(
                     "clip",
-                    IconName::Copy,
+                    gpui_kit_assets::IconName::Clipboard,
                     "Send clipboard to remote",
                     cx.listener(|this, _, window, cx| {
                         this.send_clipboard(cx);
@@ -959,6 +1074,7 @@ impl SessionView {
                     .text_xs()
                     .text_color(theme::toolbar_muted())
                     .text_ellipsis()
+                    .min_w(px(0.))
                     .max_w(px(260.))
                     .child(
                         if let Some(codec) = self
@@ -988,6 +1104,7 @@ impl SessionView {
             )
             .child(
                 Button::new("disc")
+                    .debug_selector(|| "disconnect-button".into())
                     .tab_stop(false)
                     .ghost()
                     .icon(IconName::WindowClose)
@@ -1003,6 +1120,7 @@ impl SessionView {
     fn render_floating_toolbar(
         &self,
         fullscreen: bool,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -1025,7 +1143,7 @@ impl SessionView {
                             .rounded_b_lg()
                             .shadow_lg()
                             .overflow_hidden()
-                            .child(self.render_toolbar(fullscreen, cx))
+                            .child(self.render_toolbar(fullscreen, compact, cx))
                             .into_any_element()
                     } else {
                         div()
@@ -1048,6 +1166,7 @@ impl SessionView {
     fn render_menu(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.phase == Phase::Connected && !self.view_only();
         let scale = self.scale;
+        let (_, mod_label) = self.remote_copy_paste_modifier();
         div()
             .absolute()
             .top_3()
@@ -1058,6 +1177,8 @@ impl SessionView {
             .child(
                 v_flex()
                     .id("session-menu")
+                    .max_h(relative(0.95))
+                    .overflow_y_scroll()
                     .occlude()
                     .w(px(280.))
                     .p_1()
@@ -1137,9 +1258,36 @@ impl SessionView {
                             "m-cad",
                             IconName::SquareTerminal,
                             "Send Ctrl+Alt+Del",
-                            cx.listener(|this, _, window, cx| {
+                            cx.listener(|this, _, _, cx| {
                                 this.show_menu = false;
                                 this.send_cad();
+                                cx.notify();
+                            }),
+                        )
+                        .disabled(!live),
+                    )
+                    .child(
+                        menu_item(
+                            "m-copy",
+                            gpui_kit_assets::IconName::ClipboardCopy,
+                            format!("Copy ({mod_label}C)"),
+                            cx.listener(|this, _, window, cx| {
+                                this.show_menu = false;
+                                this.send_remote_copy();
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .disabled(!live),
+                    )
+                    .child(
+                        menu_item(
+                            "m-paste",
+                            gpui_kit_assets::IconName::ClipboardPaste,
+                            format!("Paste ({mod_label}V)"),
+                            cx.listener(|this, _, window, cx| {
+                                this.show_menu = false;
+                                this.send_remote_paste(cx);
                                 this.focus.focus(window, cx);
                                 cx.notify();
                             }),
@@ -1149,7 +1297,7 @@ impl SessionView {
                     .child(
                         menu_item(
                             "m-clip",
-                            IconName::Copy,
+                            gpui_kit_assets::IconName::Clipboard,
                             "Send clipboard",
                             cx.listener(|this, _, window, cx| {
                                 this.show_menu = false;
@@ -1514,6 +1662,7 @@ impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_local_cursor(window, cx);
         let fullscreen = window.is_fullscreen();
+        let compact = window.viewport_size().width < px(760.);
         let show_pinned = self.pin_toolbar;
 
         v_flex()
@@ -1594,7 +1743,7 @@ impl Render for SessionView {
                 )
             })
             .when(show_pinned, |this| {
-                this.child(self.render_toolbar(fullscreen, cx))
+                this.child(self.render_toolbar(fullscreen, compact, cx))
             })
             .child(
                 div()
@@ -1661,7 +1810,7 @@ impl Render for SessionView {
                             .child(self.render_picture(cx)),
                     )
                     .when(!show_pinned && self.phase != Phase::Ended, |this| {
-                        this.child(self.render_floating_toolbar(fullscreen, cx))
+                        this.child(self.render_floating_toolbar(fullscreen, compact, cx))
                     })
                     .when(self.info_open, |this| this.child(self.render_info()))
                     .when(self.show_menu, |this| {
@@ -1811,7 +1960,7 @@ fn toolbar_sep() -> impl IntoElement {
 
 fn tool_btn(
     id: &'static str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     tip: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
@@ -1842,7 +1991,7 @@ fn key_chip(
 
 fn menu_item(
     id: &'static str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
