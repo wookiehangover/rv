@@ -112,7 +112,7 @@ impl ScaleMode {
 }
 
 /// Transport is selected explicitly. Never downgrade an Apple session to VNC.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ViewerMode {
     #[default]
     Vnc,

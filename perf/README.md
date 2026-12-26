@@ -12,7 +12,7 @@ The in-tree decoder comparison checks every rectangle and output byte for six sy
 
 ## Reproduce on Windows
 
-Use a Windows Rust MSVC toolchain (tested with Rust 1.96.0), Visual Studio C++ tools, Windows SDK and Strawberry Perl. Run from the repository root in PowerShell.
+Use a Windows Rust MSVC toolchain (tested with Rust 1.100.0), Visual Studio C++ tools, Windows SDK and Strawberry Perl. Run from the repository root in PowerShell.
 
     $env:OPENSSL_NO_ASM="1"
     $env:CARGO_PROFILE_RELEASE_OPT_LEVEL="2"
